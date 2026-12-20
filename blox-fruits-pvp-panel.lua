@@ -62,6 +62,30 @@ local DEFAULTS = {
             { x = 20, y = 300, slot = 1, visible = true, locked = false },
         },
     },
+    bug = {
+        enabled = true,
+        triggerVisible = true,
+        triggerLocked = false,
+        triggerX = 84, triggerY = 300,
+        tapCount = 2, tapWindow = 0.25,
+        inputMode = "Auto",
+        skillKey = "Z",
+        switchKey = "Two",
+        holdMs = 140,
+        switchTiming = "End",
+        switchHoldMs = 70,
+        swipeX = 140,
+        swipeY = -140,
+        swipeMs = 260,
+        lookup = true,
+        lookupPx = 180,
+        cooldownMs = 600,
+        autoShiftlock = false,
+        shiftKey = "LeftShift",
+        zBtnX = 0, zBtnY = 0,
+        switchBtnX = 0, switchBtnY = 0,
+        swipeStartX = 0.72, swipeStartY = 0.62,
+    },
 }
 
 local function deepCopy(t)
@@ -1497,6 +1521,465 @@ headerButton("x", -46, function()
     setWindowVisible(false)
 end)
 
+-- bug engine (superhuman / godhuman Z glitch trigger) -------------------
+
+local bugTrigger = nil
+local bugTriggerStroke = nil
+local bugState = {
+    running = false,
+    lastRun = -math.huge,
+    taps = 0,
+    tapThread = nil,
+    capture = nil,
+    captureToken = nil,
+}
+
+local BUG_POINTS = {
+    z = { xKey = "zBtnX", yKey = "zBtnY", label = "Z skill button" },
+    switch = { xKey = "switchBtnX", yKey = "switchBtnY", label = "switch slot button" },
+    swipe = { xKey = "swipeStartX", yKey = "swipeStartY", label = "swipe start point" },
+}
+
+local function refreshBugTrigger()
+    if not bugTrigger then
+        return
+    end
+    local cfg = Config.bug
+    bugTrigger.Visible = cfg.triggerVisible ~= false and bugState.capture == nil
+    if bugState.running then
+        bugTrigger.Text = "RUN"
+        bugTrigger.TextColor3 = Theme.accent
+        bugTriggerStroke.Color = Theme.accent
+    elseif cfg.triggerLocked then
+        bugTrigger.Text = "LB"
+        bugTrigger.TextColor3 = Theme.text
+        bugTriggerStroke.Color = Theme.dim
+    else
+        bugTrigger.Text = "BUG"
+        bugTrigger.TextColor3 = Theme.accent
+        bugTriggerStroke.Color = Theme.accent
+    end
+end
+
+local function bugViewport()
+    local vp = Camera and Camera.ViewportSize or nil
+    if not vp or vp.X <= 0 or vp.Y <= 0 then
+        return nil
+    end
+    return vp
+end
+
+local function bugPoint(xKey, yKey)
+    local vp = bugViewport()
+    if not vp then
+        return 0, 0
+    end
+    local x = tonumber(Config.bug[xKey]) or 0
+    local y = tonumber(Config.bug[yKey]) or 0
+    return x * vp.X, y * vp.Y
+end
+
+local function bugMouseDelta(dx, dy)
+    if math.abs(dx) < 0.001 and math.abs(dy) < 0.001 then
+        return true
+    end
+    if type(mousemoverel) == "function" then
+        if pcall(mousemoverel, dx, dy) then
+            return true
+        end
+    end
+    return pcall(function()
+        VIM:SendMouseMoveDeltaEvent(dx, dy, game)
+    end)
+end
+
+local function bugTouch(id, state, x, y)
+    return pcall(function()
+        VIM:SendTouchEvent(id, state, x, y)
+    end)
+end
+
+local function bugSwipeMouse(dx, dy, ms)
+    local steps = math.max(4, math.floor(ms / 20))
+    local interval = math.max(0.008, (ms / 1000) / steps)
+    local moved = false
+    for _ = 1, steps do
+        if bugMouseDelta(dx / steps, dy / steps) then
+            moved = true
+        end
+        task.wait(interval)
+    end
+    return moved
+end
+
+local function bugSwipeTouch(id, x0, y0, dx, dy, ms)
+    local steps = math.max(4, math.floor(ms / 20))
+    local interval = math.max(0.008, (ms / 1000) / steps)
+    if not bugTouch(id, 0, x0, y0) then
+        return false
+    end
+    for i = 1, steps do
+        task.wait(interval)
+        if not bugTouch(id, 1, x0 + dx * (i / steps), y0 + dy * (i / steps)) then
+            bugTouch(id, 2, x0 + dx, y0 + dy)
+            return false
+        end
+    end
+    bugTouch(id, 2, x0 + dx, y0 + dy)
+    return true
+end
+
+local function bugRunKeyboard(cfg)
+    if not keyFromName(tostring(cfg.skillKey)) then
+        notify("bug: invalid skill key")
+        return false
+    end
+    if not keyFromName(tostring(cfg.switchKey)) then
+        notify("bug: invalid switch slot key")
+        return false
+    end
+    if cfg.autoShiftlock and keyFromName(tostring(cfg.shiftKey)) then
+        sendKey(true, cfg.shiftKey)
+        task.wait(0.03)
+        sendKey(false, cfg.shiftKey)
+        task.wait(0.04)
+    end
+    if cfg.lookup then
+        local px = tonumber(cfg.lookupPx) or 0
+        if px > 0 then
+            bugSwipeMouse(0, -px, 150)
+        end
+        task.wait(0.04)
+    end
+
+    local zKey, swKey = cfg.skillKey, cfg.switchKey
+    local hold = math.max(tonumber(cfg.holdMs) or 140, 10) / 1000
+    local dx, dy = tonumber(cfg.swipeX) or 0, tonumber(cfg.swipeY) or 0
+    local ms = math.max(tonumber(cfg.swipeMs) or 260, 40)
+    local swHold = math.max(tonumber(cfg.switchHoldMs) or 70, 10) / 1000
+    local timing = cfg.switchTiming or "End"
+    local swDown = false
+    local function pressSwitch()
+        if not swDown then
+            swDown = true
+            sendKey(true, swKey)
+        end
+    end
+
+    sendKey(true, zKey)
+    task.wait(hold)
+    if timing == "Start" then
+        pressSwitch()
+        bugSwipeMouse(dx, dy, ms)
+    elseif timing == "During" then
+        bugSwipeMouse(dx * 0.55, dy * 0.55, ms * 0.55)
+        pressSwitch()
+        bugSwipeMouse(dx * 0.45, dy * 0.45, ms * 0.45)
+    else
+        bugSwipeMouse(dx, dy, ms)
+        pressSwitch()
+    end
+    task.wait(swHold)
+    if swDown then
+        sendKey(false, swKey)
+    end
+    sendKey(false, zKey)
+    return true
+end
+
+local function bugRunTouch(cfg)
+    local zx, zy = bugPoint("zBtnX", "zBtnY")
+    local sx, sy = bugPoint("switchBtnX", "switchBtnY")
+    if zx <= 0 or zy <= 0 then
+        notify("bug: calibrate the Z skill button first")
+        return false
+    end
+    if sx <= 0 or sy <= 0 then
+        notify("bug: calibrate the switch slot button first")
+        return false
+    end
+    local x0, y0 = bugPoint("swipeStartX", "swipeStartY")
+    if x0 <= 0 or y0 <= 0 then
+        local vp = bugViewport()
+        if not vp then
+            return false
+        end
+        x0, y0 = vp.X * 0.72, vp.Y * 0.62
+    end
+
+    if cfg.lookup then
+        local px = tonumber(cfg.lookupPx) or 0
+        if px > 0 then
+            if not bugSwipeTouch(14, x0, y0, 0, -px, 150) then
+                notify("bug: executor blocks SendTouchEvent")
+                return false
+            end
+        end
+        task.wait(0.04)
+    end
+
+    if not bugTouch(11, 0, zx, zy) then
+        notify("bug: executor blocks SendTouchEvent")
+        return false
+    end
+    task.wait(math.max(tonumber(cfg.holdMs) or 140, 10) / 1000)
+
+    local dx, dy = tonumber(cfg.swipeX) or 0, tonumber(cfg.swipeY) or 0
+    local ms = math.max(tonumber(cfg.swipeMs) or 260, 40)
+    local swHold = math.max(tonumber(cfg.switchHoldMs) or 70, 10) / 1000
+    local timing = cfg.switchTiming or "End"
+    local swDown = false
+    local function pressSwitch()
+        if not swDown then
+            swDown = true
+            bugTouch(13, 0, sx, sy)
+        end
+    end
+
+    if timing == "Start" then
+        pressSwitch()
+    end
+    if not bugTouch(12, 0, x0, y0) then
+        bugTouch(11, 2, zx, zy)
+        notify("bug: executor blocks SendTouchEvent")
+        return false
+    end
+    local steps = math.max(4, math.floor(ms / 20))
+    local interval = math.max(0.008, (ms / 1000) / steps)
+    local pressAt = math.max(1, math.floor(steps * 0.55))
+    for i = 1, steps do
+        task.wait(interval)
+        bugTouch(12, 1, x0 + dx * (i / steps), y0 + dy * (i / steps))
+        if timing == "During" and i == pressAt then
+            pressSwitch()
+        end
+    end
+    bugTouch(12, 2, x0 + dx, y0 + dy)
+    if timing == "End" then
+        pressSwitch()
+    end
+    task.wait(swHold)
+    if swDown then
+        bugTouch(13, 2, sx, sy)
+    end
+    bugTouch(11, 2, zx, zy)
+    return true
+end
+
+local function bugResolveMode(cfg)
+    local mode = cfg.inputMode
+    if mode == "Keyboard" or mode == "Touch" then
+        return mode
+    end
+    if UIS.TouchEnabled and not UIS.KeyboardEnabled then
+        return "Touch"
+    end
+    if type(mousemoverel) == "function" then
+        return "Keyboard"
+    end
+    if UIS.KeyboardEnabled and not UIS.TouchEnabled then
+        return "Keyboard"
+    end
+    return "Touch"
+end
+
+local function runBug()
+    local cfg = Config.bug
+    if not cfg.enabled then
+        notify("bug disabled")
+        return false
+    end
+    if bugState.running then
+        notify("bug already running")
+        return false
+    end
+    if bugState.capture then
+        notify("bug: finish calibration first")
+        return false
+    end
+    local now = os.clock()
+    local cd = math.max(tonumber(cfg.cooldownMs) or 0, 0) / 1000
+    if now - bugState.lastRun < cd then
+        notify("bug cooldown")
+        return false
+    end
+    local mode = bugResolveMode(cfg)
+    bugState.running = true
+    bugState.lastRun = now
+    local hid = false
+    if mode == "Touch" then
+        hid = true
+        screen.Enabled = false
+    end
+    refreshBugTrigger()
+    task.spawn(function()
+        local co = coroutine.create(function()
+            if mode == "Touch" then
+                return bugRunTouch(cfg)
+            end
+            return bugRunKeyboard(cfg)
+        end)
+        local callOk, ok = true, false
+        while true do
+            local resumed, value = coroutine.resume(co)
+            if not resumed then
+                callOk, ok = false, value
+                break
+            end
+            if coroutine.status(co) == "dead" then
+                ok = value
+                break
+            end
+            task.wait(type(value) == "number" and value or 0)
+        end
+        bugState.running = false
+        if hid then
+            screen.Enabled = true
+        end
+        refreshBugTrigger()
+        if not callOk then
+            notify("bug error: " .. tostring(ok))
+        elseif ok then
+            notify("bug fired (" .. mode .. ")")
+        end
+    end)
+    return true
+end
+
+local function bugStartCapture(kind)
+    local def = BUG_POINTS[kind]
+    if not def then
+        return
+    end
+    if bugState.running then
+        notify("bug running; wait")
+        return
+    end
+    if bugState.captureToken then
+        pcall(task.cancel, bugState.captureToken)
+        bugState.captureToken = nil
+    end
+    bugState.capture = kind
+    screen.Enabled = false
+    refreshBugTrigger()
+    bugState.captureToken = task.delay(6, function()
+        if bugState.capture == kind then
+            bugState.capture = nil
+            bugState.captureToken = nil
+            screen.Enabled = true
+            refreshBugTrigger()
+            notify("capture cancelled")
+        end
+    end)
+end
+
+local function bugHandleCapture(input)
+    local kind = bugState.capture
+    if not kind then
+        return false
+    end
+    local ut = input.UserInputType
+    if ut ~= Enum.UserInputType.Touch and ut ~= Enum.UserInputType.MouseButton1 then
+        return false
+    end
+    local vp = bugViewport()
+    if not vp then
+        return false
+    end
+    local def = BUG_POINTS[kind]
+    local nx = math.clamp(input.Position.X / vp.X, 0, 1)
+    local ny = math.clamp(input.Position.Y / vp.Y, 0, 1)
+    Config.bug[def.xKey] = nx
+    Config.bug[def.yKey] = ny
+    bugState.capture = nil
+    if bugState.captureToken then
+        pcall(task.cancel, bugState.captureToken)
+        bugState.captureToken = nil
+    end
+    screen.Enabled = true
+    refreshUi()
+    refreshBugTrigger()
+    notify(string.format("%s saved: %.2f, %.2f", def.label, nx, ny))
+    return true
+end
+
+bugTrigger = inst("TextButton", {
+    Name = "BugTrigger",
+    Size = UDim2.fromOffset(56, 56),
+    Position = UDim2.fromOffset(Config.bug.triggerX, Config.bug.triggerY),
+    BackgroundColor3 = Theme.panel,
+    Text = "BUG",
+    Font = Enum.Font.GothamBold,
+    TextSize = 11,
+    TextColor3 = Theme.accent,
+    AutoButtonColor = false,
+    ZIndex = 56,
+}, screen)
+corner(bugTrigger, 28)
+bugTriggerStroke = stroke(bugTrigger, Theme.accent, 1.5)
+
+do
+    local dragging, dragStart, startPos, moved = false, nil, nil, 0
+    bugTrigger.InputBegan:Connect(function(input)
+        if dragging then
+            return
+        end
+        if input.UserInputType ~= Enum.UserInputType.MouseButton1
+            and input.UserInputType ~= Enum.UserInputType.Touch then
+            return
+        end
+        dragging = true
+        dragStart = input.Position
+        startPos = bugTrigger.Position
+        moved = 0
+        input.Changed:Connect(function()
+            if not dragging or input.UserInputState ~= Enum.UserInputState.End then
+                return
+            end
+            dragging = false
+            if moved > 6 then
+                Config.bug.triggerX = bugTrigger.Position.X.Offset
+                Config.bug.triggerY = bugTrigger.Position.Y.Offset
+                return
+            end
+            bugState.taps = bugState.taps + 1
+            if bugState.tapThread then
+                pcall(task.cancel, bugState.tapThread)
+                bugState.tapThread = nil
+            end
+            if bugState.taps >= (tonumber(Config.bug.tapCount) or 2) then
+                bugState.taps = 0
+                Config.bug.triggerLocked = not Config.bug.triggerLocked
+                refreshBugTrigger()
+                refreshUi()
+                notify(Config.bug.triggerLocked and "bug trigger locked" or "bug trigger unlocked")
+                return
+            end
+            bugState.tapThread = task.delay(tonumber(Config.bug.tapWindow) or 0.25, function()
+                bugState.tapThread = nil
+                bugState.taps = 0
+                runBug()
+            end)
+        end)
+    end)
+    bugTrigger.InputChanged:Connect(function(input)
+        if not dragging or Config.bug.triggerLocked then
+            return
+        end
+        if input.UserInputType ~= Enum.UserInputType.MouseMovement
+            and input.UserInputType ~= Enum.UserInputType.Touch then
+            return
+        end
+        local delta = input.Position - dragStart
+        moved = math.max(moved, math.abs(delta.X) + math.abs(delta.Y))
+        bugTrigger.Position = UDim2.new(
+            startPos.X.Scale, startPos.X.Offset + delta.X,
+            startPos.Y.Scale, startPos.Y.Offset + delta.Y
+        )
+    end)
+end
+refreshBugTrigger()
+
 -- tabs -----------------------------------------------------------------
 
 local tabBar = inst("Frame", {
@@ -1531,9 +2014,11 @@ local function selectTab(name)
     end
 end
 
+local TAB_COUNT = 4
+
 local function addTab(name, text)
     local btn = inst("TextButton", {
-        Size = UDim2.new(0.333, -4, 1, 0),
+        Size = UDim2.new(1 / TAB_COUNT, -5, 1, 0),
         BackgroundColor3 = Theme.panel,
         Font = Enum.Font.GothamMedium,
         TextSize = 12,
@@ -2113,6 +2598,152 @@ end)
 buttonRow(storeBody, "save slots + settings", saveMacro)
 buttonRow(storeBody, "load slots", loadMacro)
 
+-- bug page -------------------------------------------------------------
+
+local bugPage = addTab("bug", "TRIGGER BUG")
+
+local bugMain = section(bugPage, "superhuman / godhuman bug  (Z glitch)", function()
+    return Config.bug.enabled
+end)
+toggleRow(bugMain, "enabled", function()
+    return Config.bug.enabled
+end, function(v)
+    Config.bug.enabled = v
+end)
+cycleRow(bugMain, "input mode", function()
+    return Config.bug.inputMode
+end, function(v)
+    Config.bug.inputMode = v
+end, { "Auto", "Keyboard", "Touch" })
+keybindRow(bugMain, "skill key (Z)", function()
+    return Config.bug.skillKey
+end, function(v)
+    Config.bug.skillKey = v
+end)
+keybindRow(bugMain, "switch slot key", function()
+    return Config.bug.switchKey
+end, function(v)
+    Config.bug.switchKey = v
+end)
+cycleRow(bugMain, "switch timing", function()
+    return Config.bug.switchTiming
+end, function(v)
+    Config.bug.switchTiming = v
+end, { "End", "During", "Start" })
+sliderRow(bugMain, "hold ms", function()
+    return Config.bug.holdMs
+end, function(v)
+    Config.bug.holdMs = v
+end, 20, 500, 10, "%d ms")
+sliderRow(bugMain, "switch hold ms", function()
+    return Config.bug.switchHoldMs
+end, function(v)
+    Config.bug.switchHoldMs = v
+end, 20, 300, 10, "%d ms")
+sliderRow(bugMain, "swipe dx", function()
+    return Config.bug.swipeX
+end, function(v)
+    Config.bug.swipeX = v
+end, -500, 500, 10, "%d px")
+sliderRow(bugMain, "swipe dy", function()
+    return Config.bug.swipeY
+end, function(v)
+    Config.bug.swipeY = v
+end, -500, 500, 10, "%d px")
+sliderRow(bugMain, "swipe ms", function()
+    return Config.bug.swipeMs
+end, function(v)
+    Config.bug.swipeMs = v
+end, 60, 900, 20, "%d ms")
+toggleRow(bugMain, "look up first", function()
+    return Config.bug.lookup
+end, function(v)
+    Config.bug.lookup = v
+end)
+sliderRow(bugMain, "look up px", function()
+    return Config.bug.lookupPx
+end, function(v)
+    Config.bug.lookupPx = v
+end, 0, 500, 10, "%d px")
+sliderRow(bugMain, "cooldown ms", function()
+    return Config.bug.cooldownMs
+end, function(v)
+    Config.bug.cooldownMs = v
+end, 100, 3000, 50, "%d ms")
+toggleRow(bugMain, "auto shiftlock press", function()
+    return Config.bug.autoShiftlock
+end, function(v)
+    Config.bug.autoShiftlock = v
+end)
+keybindRow(bugMain, "shiftlock key", function()
+    return Config.bug.shiftKey
+end, function(v)
+    Config.bug.shiftKey = v
+end)
+noteRow(bugMain, "hold Z, draw the swipe line while Z stays down, then switch to another slot to release it. End = switch after the swipe, During = switch mid-swipe, Start = switch before the swipe. Keyboard uses mouse delta (mousemoverel / SendMouseMoveDeltaEvent); Touch uses SendTouchEvent. Shiftlock is required by the glitch; auto shiftlock only toggles the key, so leave it off if shiftlock is already on.")
+
+local bugCal = section(bugPage, "touch calibration", function()
+    return (tonumber(Config.bug.zBtnX) or 0) > 0 and (tonumber(Config.bug.switchBtnX) or 0) > 0
+end)
+buttonRow(bugCal, "set Z skill button", function()
+    bugStartCapture("z")
+end)
+buttonRow(bugCal, "set switch slot button", function()
+    bugStartCapture("switch")
+end)
+buttonRow(bugCal, "set swipe start point", function()
+    bugStartCapture("swipe")
+end)
+local calRow = mkRow(bugCal, 36)
+local calLabel = label(calRow, "", {
+    Size = UDim2.new(1, 0, 1, 0),
+    TextSize = 10,
+    TextColor3 = Theme.dim,
+    TextWrapped = true,
+})
+local function renderBugCal()
+    local cfg = Config.bug
+    local function pct(v)
+        return math.floor((tonumber(v) or 0) * 100 + 0.5) .. "%"
+    end
+    local function pt(xKey, yKey)
+        local x, y = tonumber(cfg[xKey]) or 0, tonumber(cfg[yKey]) or 0
+        if x <= 0 or y <= 0 then
+            return "unset"
+        end
+        return pct(x) .. ", " .. pct(y)
+    end
+    calLabel.Text = "Z: " .. pt("zBtnX", "zBtnY")
+        .. "   switch: " .. pt("switchBtnX", "switchBtnY")
+        .. "   swipe start: " .. pt("swipeStartX", "swipeStartY")
+        .. "  (touch mode needs Z + switch)"
+end
+table.insert(uiRefreshers, renderBugCal)
+renderBugCal()
+noteRow(bugCal, "tap a set button, the panel hides, then tap that game button once. coordinates are stored as a percent of the viewport.")
+
+local bugTrigBody = section(bugPage, "trigger button", function()
+    return Config.bug.triggerVisible
+end)
+toggleRow(bugTrigBody, "visible", function()
+    return Config.bug.triggerVisible
+end, function(v)
+    Config.bug.triggerVisible = v
+    refreshBugTrigger()
+end)
+cycleRow(bugTrigBody, "tap count to lock", function()
+    return Config.bug.tapCount
+end, function(v)
+    Config.bug.tapCount = v
+    bugState.taps = 0
+end, { 2, 3 })
+sliderRow(bugTrigBody, "tap window", function()
+    return Config.bug.tapWindow
+end, function(v)
+    Config.bug.tapWindow = v
+end, 0.1, 0.5, 0.02, "%.2f s")
+noteRow(bugTrigBody, "floating BUG button: drag to move, single tap runs the glitch after tap window, tap N times fast to lock / unlock its position (shows LB).")
+
 -- floating icon + macro trigger ---------------------------------------
 
 local icon = inst("TextButton", {
@@ -2272,7 +2903,7 @@ rebuildTriggers = function()
             local as = obj.AbsoluteSize
             return px >= ap.X and px <= ap.X + as.X and py >= ap.Y and py <= ap.Y + as.Y
         end
-        if inside(window) or inside(icon) then
+        if inside(window) or inside(icon) or inside(bugTrigger) then
             return true
         end
         for _, tb in ipairs(triggerButtons) do
@@ -2407,6 +3038,9 @@ local function handleKey(input, down)
 end
 
 UIS.InputBegan:Connect(function(input, gameProcessed)
+    if bugHandleCapture(input) then
+        return
+    end
     recordEvent(input, true)
     if gameProcessed then
         return
@@ -2460,6 +3094,17 @@ local function loadConfig()
     end
     mergeDefaults(decoded, DEFAULTS)
     Config = decoded
+    if bugTrigger then
+        bugTrigger.Position = UDim2.fromOffset(
+            tonumber(Config.bug.triggerX) or 84,
+            tonumber(Config.bug.triggerY) or 300
+        )
+    end
+    bugState.taps = 0
+    if bugState.tapThread then
+        pcall(task.cancel, bugState.tapThread)
+        bugState.tapThread = nil
+    end
     if Config.silent.enabled then
         installSilentHook()
         installMouseHook()
@@ -2471,6 +3116,7 @@ local function loadConfig()
     if refreshTriggerRows then
         refreshTriggerRows()
     end
+    refreshBugTrigger()
     notify("config loaded")
 end
 
@@ -2525,16 +3171,18 @@ task.spawn(function()
             if refreshTriggers then
                 refreshTriggers()
             end
+            refreshBugTrigger()
             for _, entry in ipairs(statusDots) do
                 local on = entry.get and entry.get()
                 entry.dot.BackgroundColor3 = on and Theme.accent or Theme.dim
             end
             watermark.Text = string.format(
-                "bf-panel  aim:%s  silent:%s  esp:%s  macro:%d",
+                "bf-panel  aim:%s  silent:%s  esp:%s  macro:%d  bug:%s",
                 Config.aim.enabled and "on" or "off",
                 Config.silent.enabled and "on" or "off",
                 Config.esp.enabled and "on" or "off",
-                slotEventCount()
+                slotEventCount(),
+                bugState.running and "run" or (Config.bug.enabled and "on" or "off")
             )
         end
     end
@@ -2600,6 +3248,7 @@ if refreshTriggerRows then
     refreshTriggerRows()
 end
 refreshUi()
+refreshBugTrigger()
 
 selectTab("pvp")
 notify("panel loaded  (" .. Config.ui.key .. " toggles menu)")
