@@ -32,15 +32,17 @@ local MACRO_FILE = DIR .. "/macro.json"
 local DEFAULTS = {
     ui = { open = true, key = "Insert" },
     aim = {
-        enabled = false, key = "Q", mode = "Hold", part = "Head",
+        enabled = false, key = "Q", mode = "Always", part = "Head",
         zoneShape = "Circle", zone = 160, maxDistance = 260,
         smoothing = 16, prediction = false, speed = 300,
         teamCheck = true, friendCheck = false, wallCheck = false,
     },
     silent = {
-        enabled = false, key = "E", mode = "Hold", part = "Head",
+        enabled = false, key = "E", mode = "Always", part = "Head",
         zoneShape = "Circle", zone = 160, maxDistance = 300,
         teamCheck = true, wallCheck = false,
+        prediction = true, predictStrength = 0.12,
+        remoteHook = false, rayHook = true, mouseHook = true,
     },
     esp = {
         enabled = true, box = true, name = true, health = true,
@@ -50,12 +52,15 @@ local DEFAULTS = {
     lag = {
         quality = false, effects = false, postfx = false,
         shadows = false, fpsCap = 0,
+        terrain = false, partShadows = false, lights = false,
+        decals = false, keepStrip = false,
     },
     macro = {
-        speed = 1, loop = false, loopDelay = 0.1,
-        tapCount = 2, tapWindow = 0.22, tapAction = "Play",
-        triggerVisible = true, triggerLocked = false,
-        triggerX = 20, triggerY = 300,
+        slot = 1,
+        tapCount = 2, tapWindow = 0.25, tapAction = "Play",
+        triggers = {
+            { x = 20, y = 300, slot = 1, visible = true, locked = false },
+        },
     },
 }
 
@@ -135,6 +140,14 @@ local function nextOrder(container)
     return orderCounters[container]
 end
 
+local uiRefreshers = {}
+
+local function refreshUi()
+    for _, fn in ipairs(uiRefreshers) do
+        pcall(fn)
+    end
+end
+
 local function label(parentObj, text, props)
     local base = {
         BackgroundTransparency = 1,
@@ -185,6 +198,7 @@ local function toggleRow(parentObj, text, get, set)
         set(not get())
         render()
     end)
+    table.insert(uiRefreshers, render)
     render()
     return r
 end
@@ -203,12 +217,16 @@ local function cycleRow(parentObj, text, get, set, options)
         AutoButtonColor = false,
     }, r)
     corner(btn, 5)
+    local function render()
+        btn.Text = tostring(get())
+    end
     btn.MouseButton1Click:Connect(function()
         local idx = table.find(options, get()) or 0
         local nxt = options[(idx % #options) + 1]
         set(nxt)
-        btn.Text = tostring(nxt)
+        render()
     end)
+    table.insert(uiRefreshers, render)
     return r
 end
 
@@ -234,6 +252,11 @@ local function keybindRow(parentObj, text, get, set)
         end
         pendingKeybind = { btn = btn, get = get, set = set }
         btn.Text = "press key"
+    end)
+    table.insert(uiRefreshers, function()
+        if not (pendingKeybind and pendingKeybind.btn == btn) then
+            btn.Text = tostring(get())
+        end
     end)
     return r
 end
@@ -307,6 +330,9 @@ local function sliderRow(parentObj, text, get, set, min, max, step, fmt)
             dragging = false
         end
     end)
+    table.insert(uiRefreshers, function()
+        render(get())
+    end)
     render(get())
     return r
 end
@@ -336,7 +362,24 @@ end
 local aimState = { hold = false, toggled = false, current = nil, warned = false, lastAttack = 0 }
 local silentState = { hold = false, toggled = false, targetPos = nil, target = nil }
 local espEntries = {}
-local macro = { events = {}, recording = false, playing = false, start = 0 }
+local SLOT_COUNT = 4
+local macro = {
+    slots = {},
+    recording = nil,
+    recStart = 0,
+    newEvents = {},
+    playing = {},
+}
+for i = 1, SLOT_COUNT do
+    macro.slots[i] = { events = {}, speed = 1, loop = false, loopDelay = 0.1 }
+end
+local isOverOwnGui = function()
+    return false
+end
+local rebuildTriggers
+local refreshTriggers
+local refreshTriggerRows
+local addTrigger
 
 -- gui root -------------------------------------------------------------
 
@@ -424,7 +467,7 @@ end
 
 -- lag engine -----------------------------------------------------------
 
-local lagStores = { quality = {}, effects = {}, postfx = {}, shadows = {} }
+local lagStores = { quality = {}, effects = {}, postfx = {}, shadows = {}, terrain = {}, partShadows = {}, lights = {}, decals = {} }
 
 local function remember(bucket, obj, prop)
     local ok, old = pcall(function()
@@ -507,10 +550,16 @@ local function setPostFX(on)
             if child:IsA("BlurEffect")
                 or child:IsA("BloomEffect")
                 or child:IsA("SunRaysEffect")
-                or child:IsA("DepthOfFieldEffect") then
+                or child:IsA("DepthOfFieldEffect")
+                or child:IsA("Clouds") then
                 remember(lagStores.postfx, child, "Enabled")
                 pcall(function()
                     child.Enabled = false
+                end)
+            elseif child:IsA("Atmosphere") then
+                remember(lagStores.postfx, child, "Density")
+                pcall(function()
+                    child.Density = 0
                 end)
             end
         end
@@ -524,9 +573,13 @@ local function setShadows(on)
     if on then
         remember(lagStores.shadows, Lighting, "GlobalShadows")
         remember(lagStores.shadows, Lighting, "FogEnd")
+        remember(lagStores.shadows, Lighting, "EnvironmentDiffuseScale")
+        remember(lagStores.shadows, Lighting, "EnvironmentSpecularScale")
         pcall(function()
             Lighting.GlobalShadows = false
             Lighting.FogEnd = 400
+            Lighting.EnvironmentDiffuseScale = 0
+            Lighting.EnvironmentSpecularScale = 0
         end)
         return true
     end
@@ -548,24 +601,156 @@ local function applyFpsCap()
     return true
 end
 
+local function setTerrain(on)
+    local terrain = Workspace:FindFirstChildOfClass("Terrain")
+    if not terrain then
+        return false
+    end
+    if on then
+        if #lagStores.terrain > 0 then
+            return true
+        end
+        for _, prop in ipairs({ "WaterWaveSize", "WaterWaveSpeed", "WaterReflectance", "WaterTransparency" }) do
+            remember(lagStores.terrain, terrain, prop)
+        end
+        pcall(function()
+            terrain.WaterWaveSize = 0
+            terrain.WaterWaveSpeed = 0
+            terrain.WaterReflectance = 0
+            terrain.WaterTransparency = 1
+        end)
+        return true
+    end
+    restoreBucket(lagStores.terrain)
+    return true
+end
+
+local function setPartShadows(on)
+    if on then
+        if #lagStores.partShadows > 0 then
+            return true
+        end
+        local count = 0
+        for _, d in ipairs(Workspace:GetDescendants()) do
+            if d:IsA("BasePart") then
+                local ok, cs = pcall(function()
+                    return d.CastShadow
+                end)
+                if ok and cs then
+                    remember(lagStores.partShadows, d, "CastShadow")
+                    pcall(function()
+                        d.CastShadow = false
+                    end)
+                    count = count + 1
+                end
+            end
+        end
+        notify("part shadows off: " .. count)
+        return true
+    end
+    restoreBucket(lagStores.partShadows)
+    return true
+end
+
+local function setLights(on)
+    if on then
+        if #lagStores.lights > 0 then
+            return true
+        end
+        local count = 0
+        for _, d in ipairs(Workspace:GetDescendants()) do
+            if d:IsA("Light") then
+                local ok, en = pcall(function()
+                    return d.Enabled
+                end)
+                if ok and en then
+                    remember(lagStores.lights, d, "Enabled")
+                    pcall(function()
+                        d.Enabled = false
+                    end)
+                    count = count + 1
+                end
+            end
+        end
+        notify("lights off: " .. count)
+        return true
+    end
+    restoreBucket(lagStores.lights)
+    return true
+end
+
+local function setDecals(on)
+    if on then
+        if #lagStores.decals > 0 then
+            return true
+        end
+        local count = 0
+        for _, d in ipairs(Workspace:GetDescendants()) do
+            if d:IsA("Decal") or d:IsA("Texture") then
+                local ok, tr = pcall(function()
+                    return d.Transparency
+                end)
+                if ok and tr < 1 then
+                    remember(lagStores.decals, d, "Transparency")
+                    pcall(function()
+                        d.Transparency = 1
+                    end)
+                    count = count + 1
+                end
+            end
+        end
+        notify("decals hidden: " .. count)
+        return true
+    end
+    restoreBucket(lagStores.decals)
+    return true
+end
+
 -- macro engine ---------------------------------------------------------
 
-local function recordStart()
+local function activeSlotIndex()
+    local n = math.floor(tonumber(Config.macro.slot) or 1)
+    return math.clamp(n, 1, SLOT_COUNT)
+end
+
+local function activeSlot()
+    return macro.slots[activeSlotIndex()]
+end
+
+local function slotEventCount()
+    local n = 0
+    for i = 1, SLOT_COUNT do
+        n = n + #macro.slots[i].events
+    end
+    return n
+end
+
+local function recordStart(slotIndex)
     if macro.recording then
         return
     end
-    macro.events = {}
-    macro.recording = true
-    macro.start = os.clock()
-    notify("recording")
+    local idx = math.clamp(math.floor(tonumber(slotIndex) or activeSlotIndex()), 1, SLOT_COUNT)
+    macro.recording = idx
+    macro.recStart = os.clock()
+    macro.newEvents = {}
+    notify("recording -> slot " .. idx)
+    if refreshTriggers then
+        refreshTriggers()
+    end
 end
 
 local function recordStop()
     if not macro.recording then
         return
     end
-    macro.recording = false
-    notify("recorded " .. #macro.events .. " events")
+    local idx = macro.recording
+    macro.slots[idx].events = macro.newEvents
+    macro.newEvents = {}
+    macro.recording = nil
+    notify("slot " .. idx .. ": " .. #macro.slots[idx].events .. " events")
+    if refreshTriggers then
+        refreshTriggers()
+    end
 end
 
 local function recordEvent(input, down)
@@ -575,66 +760,135 @@ local function recordEvent(input, down)
     if UIS:GetFocusedTextBox() then
         return
     end
-    local t = os.clock() - macro.start
-    if input.UserInputType == Enum.UserInputType.Keyboard then
-        table.insert(macro.events, { t = t, down = down, kind = "Key", code = input.KeyCode.Name })
-    elseif input.UserInputType == Enum.UserInputType.MouseButton1
-        or input.UserInputType == Enum.UserInputType.Touch then
-        table.insert(macro.events, {
-            t = t, down = down, kind = "Pointer",
-            x = input.Position.X, y = input.Position.Y,
+    local t = os.clock() - macro.recStart
+    local ut = input.UserInputType
+    if ut == Enum.UserInputType.Keyboard then
+        table.insert(macro.newEvents, { t = t, down = down, kind = "Key", code = input.KeyCode.Name })
+    elseif ut == Enum.UserInputType.Touch then
+        if isOverOwnGui(input.Position) then
+            return
+        end
+        table.insert(macro.newEvents, {
+            t = t, down = down, kind = "Touch", x = input.Position.X, y = input.Position.Y,
         })
+    elseif ut == Enum.UserInputType.MouseButton1 then
+        if isOverOwnGui(input.Position) then
+            return
+        end
+        table.insert(macro.newEvents, {
+            t = t, down = down, kind = "Mouse", x = input.Position.X, y = input.Position.Y,
+        })
+    end
+end
+
+local function sendKey(down, code)
+    local kc = keyFromName(code)
+    if not kc then
+        return
+    end
+    if down and type(keypress) == "function" then
+        if pcall(keypress, kc) then
+            return
+        end
+    end
+    if not down and type(keyrelease) == "function" then
+        if pcall(keyrelease, kc) then
+            return
+        end
+    end
+    pcall(function()
+        VIM:SendKeyEvent(down, kc, false, game)
+    end)
+end
+
+local function sendMouse(down, x, y)
+    local ix, iy = math.floor(x + 0.5), math.floor(y + 0.5)
+    local moved = pcall(function()
+        VIM:SendMouseMoveEvent(x, y, game)
+    end)
+    if not moved then
+        if type(mousemoveabs) == "function" then
+            pcall(mousemoveabs, x, y)
+        elseif type(mousemoverel) == "function" then
+            pcall(mousemoverel, 0, 0)
+        end
+    end
+    local pressed = pcall(function()
+        -- (x, y, mouseButton, isDown, layerCollector, repeatCount)
+        VIM:SendMouseButtonEvent(ix, iy, 0, down, game, 1)
+    end)
+    if not pressed then
+        if down and type(mouse1press) == "function" then
+            pcall(mouse1press)
+        elseif not down and type(mouse1release) == "function" then
+            pcall(mouse1release)
+        end
+    end
+end
+
+local function sendTouch(down, x, y)
+    -- SendTouchEvent(touchId, state, x, y); state 0 = Begin, 2 = End
+    local state = down and 0 or 2
+    local ok = pcall(function()
+        VIM:SendTouchEvent(1, state, x, y)
+    end)
+    if not ok then
+        -- executor blocks VIM touch; best effort fallback to a mouse click
+        sendMouse(down, x, y)
     end
 end
 
 local function fireEvent(e)
     if e.kind == "Key" then
-        local kc = keyFromName(e.code)
-        if kc then
-            pcall(function()
-                VIM:SendKeyEvent(e.down, kc, false, game)
-            end)
-        end
+        sendKey(e.down, e.code)
+    elseif e.kind == "Touch" then
+        sendTouch(e.down, e.x, e.y)
     else
-        pcall(function()
-            VIM:SendMouseButtonEvent(e.x, e.y, 0, e.down, 1, game)
-        end)
+        sendMouse(e.down, e.x, e.y)
     end
 end
 
-local function playMacro()
-    if macro.playing or #macro.events == 0 then
-        return
+local function playSlot(idx)
+    idx = math.clamp(math.floor(tonumber(idx) or activeSlotIndex()), 1, SLOT_COUNT)
+    local slot = macro.slots[idx]
+    if macro.playing[idx] or #slot.events == 0 then
+        return false
     end
-    macro.playing = true
+    macro.playing[idx] = true
     task.spawn(function()
-        local cfg = Config.macro
         repeat
             local t0 = os.clock()
             local i = 1
-            while i <= #macro.events and macro.playing do
-                local e = macro.events[i]
-                local due = e.t / math.max(cfg.speed, 0.1)
+            while i <= #slot.events and macro.playing[idx] do
+                local e = slot.events[i]
+                local due = e.t / math.max(slot.speed, 0.1)
                 local now = os.clock() - t0
                 if due > now then
                     task.wait(due - now)
                 end
-                if not macro.playing then
+                if not macro.playing[idx] then
                     break
                 end
                 fireEvent(e)
                 i = i + 1
             end
-            if cfg.loop and macro.playing then
-                task.wait(math.max(cfg.loopDelay, 0))
+            if slot.loop and macro.playing[idx] then
+                task.wait(math.max(slot.loopDelay, 0))
             end
-        until not cfg.loop or not macro.playing
-        macro.playing = false
+        until not slot.loop or not macro.playing[idx]
+        macro.playing[idx] = false
     end)
+    return true
 end
 
-local function stopMacro()
-    macro.playing = false
+local function playActive()
+    return playSlot(activeSlotIndex())
+end
+
+local function stopAllMacros()
+    for i = 1, SLOT_COUNT do
+        macro.playing[i] = false
+    end
 end
 
 local function saveMacro()
@@ -642,13 +896,20 @@ local function saveMacro()
         notify("executor has no writefile")
         return
     end
+    local payload = { slots = {} }
+    for i = 1, SLOT_COUNT do
+        local s2 = macro.slots[i]
+        payload.slots[i] = {
+            events = s2.events, speed = s2.speed, loop = s2.loop, loopDelay = s2.loopDelay,
+        }
+    end
     local ok = pcall(function()
         if type(makefolder) == "function" and type(isfolder) == "function" and not isfolder(DIR) then
             makefolder(DIR)
         end
-        writefile(MACRO_FILE, HttpService:JSONEncode({ events = macro.events }))
+        writefile(MACRO_FILE, HttpService:JSONEncode(payload))
     end)
-    notify(ok and "macro saved" or "macro save failed")
+    notify(ok and "macro slots saved" or "macro save failed")
 end
 
 local function loadMacro()
@@ -668,12 +929,25 @@ local function loadMacro()
     local okDecode, decoded = pcall(function()
         return HttpService:JSONDecode(raw)
     end)
-    if not okDecode or type(decoded) ~= "table" or type(decoded.events) ~= "table" then
+    if not okDecode or type(decoded) ~= "table" then
         notify("macro file malformed")
         return
     end
-    macro.events = decoded.events
-    notify("macro loaded: " .. #macro.events .. " events")
+    if type(decoded.slots) == "table" then
+        for i = 1, SLOT_COUNT do
+            local src = decoded.slots[i]
+            if type(src) == "table" then
+                local dst = macro.slots[i]
+                dst.events = type(src.events) == "table" and src.events or {}
+                dst.speed = tonumber(src.speed) or 1
+                dst.loop = src.loop == true
+                dst.loopDelay = tonumber(src.loopDelay) or 0.1
+            end
+        end
+    elseif type(decoded.events) == "table" then
+        macro.slots[activeSlotIndex()].events = decoded.events
+    end
+    notify("macro slots loaded")
 end
 
 -- esp engine -----------------------------------------------------------
@@ -1012,7 +1286,16 @@ local function stepAim(dt)
         if target then
             local char = target.Character
             local part = char and aimPart(char, Config.silent.part)
-            silentState.targetPos = part and part.Position or nil
+            if part then
+                local pos = part.Position
+                if Config.silent.prediction then
+                    local vel = part.AssemblyLinearVelocity
+                    pos = pos + vel * math.clamp(tonumber(Config.silent.predictStrength) or 0.12, 0, 1)
+                end
+                silentState.targetPos = pos
+            else
+                silentState.targetPos = nil
+            end
         else
             silentState.targetPos = nil
         end
@@ -1041,13 +1324,42 @@ local function installSilentHook()
         local old = mt.__namecall
         setreadonly(mt, false)
         mt.__namecall = newcclosure(function(self, ...)
-            if silentState.targetPos and self == Camera then
+            local pos = silentState.targetPos
+            if pos and not (type(checkcaller) == "function" and checkcaller()) then
                 local method = getnamecallmethod()
-                if method == "ScreenPointToRay" or method == "ViewportPointToRay" then
+                local n = select("#", ...)
+                if self == Camera and (method == "ScreenPointToRay" or method == "ViewportPointToRay") then
                     local origin = Camera.CFrame.Position
-                    local dir = silentState.targetPos - origin
+                    local dir = pos - origin
                     if dir.Magnitude > 0.01 then
                         return Ray.new(origin, dir.Unit * 1000)
+                    end
+                elseif Config.silent.rayHook and self == Workspace
+                    and (method == "FindPartOnRayWithIgnoreList"
+                        or method == "FindPartOnRay"
+                        or method == "FindPartOnRayWithWhitelist") then
+                    local args = { ... }
+                    local ray = args[1]
+                    if typeof(ray) == "Ray" then
+                        local origin = ray.Origin
+                        local dir = pos - origin
+                        if dir.Magnitude > 0.01 then
+                            args[1] = Ray.new(origin, dir.Unit * 1000)
+                            return old(self, table.unpack(args, 1, n))
+                        end
+                    end
+                elseif Config.silent.remoteHook and method == "FireServer" then
+                    local args = { ... }
+                    local changed = false
+                    for i = 1, n do
+                        local a = args[i]
+                        if typeof(a) == "Vector3" and a.Magnitude >= 2 then
+                            args[i] = pos
+                            changed = true
+                        end
+                    end
+                    if changed then
+                        return old(self, table.unpack(args, 1, n))
                     end
                 end
             end
@@ -1072,7 +1384,7 @@ local function installMouseHook()
         local oldIndex = mt.__index
         setreadonly(mt, false)
         mt.__index = newcclosure(function(self, key)
-            if self == mouse and silentState.targetPos then
+            if Config.silent.mouseHook and self == mouse and silentState.targetPos then
                 local origin = Camera.CFrame.Position
                 local dir = silentState.targetPos - origin
                 if key == "Hit" then
@@ -1094,6 +1406,9 @@ end
 local function makeDraggable(handle, target, onTap)
     local dragging, dragStart, startPos, moved = false, nil, nil, 0
     handle.InputBegan:Connect(function(input)
+        if dragging then
+            return
+        end
         if input.UserInputType == Enum.UserInputType.MouseButton1
             or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
@@ -1101,7 +1416,7 @@ local function makeDraggable(handle, target, onTap)
             startPos = target.Position
             moved = 0
             input.Changed:Connect(function()
-                if input.UserInputState == Enum.UserInputState.End then
+                if dragging and input.UserInputState == Enum.UserInputState.End then
                     dragging = false
                     if onTap and moved < 6 then
                         onTap()
@@ -1370,6 +1685,7 @@ keybindRow(aimBody, "key", function()
 end, function(v)
     Config.aim.key = v
 end)
+noteRow(aimBody, "Always needs no key (use this on mobile). Hold / Toggle need a keyboard key.")
 cycleRow(aimBody, "aim part", function()
     return Config.aim.part
 end, function(v)
@@ -1431,9 +1747,10 @@ end, function(v)
     if v then
         local ok = installSilentHook()
         if ok then
-            installMouseHook()
+            local mok = installMouseHook()
+            notify("silent hook ok" .. (mok and " + mouse hook" or " (mouse hook failed)"))
         else
-            notify("executor has no hookmetamethod")
+            notify("executor has no hookmetamethod / getrawmetatable")
         end
     else
         silentState.hold = false
@@ -1481,8 +1798,33 @@ toggleRow(silentBody, "wall check", function()
 end, function(v)
     Config.silent.wallCheck = v
 end)
+toggleRow(silentBody, "prediction", function()
+    return Config.silent.prediction
+end, function(v)
+    Config.silent.prediction = v
+end)
+sliderRow(silentBody, "predict strength", function()
+    return Config.silent.predictStrength
+end, function(v)
+    Config.silent.predictStrength = v
+end, 0, 0.5, 0.01, "%.2fx")
+toggleRow(silentBody, "remote aim (FireServer Vector3)", function()
+    return Config.silent.remoteHook
+end, function(v)
+    Config.silent.remoteHook = v
+end)
+toggleRow(silentBody, "ray hooks (FindPartOnRay*)", function()
+    return Config.silent.rayHook
+end, function(v)
+    Config.silent.rayHook = v
+end)
+toggleRow(silentBody, "mouse.Hit / UnitRay spoof", function()
+    return Config.silent.mouseHook
+end, function(v)
+    Config.silent.mouseHook = v
+end)
 noteRow(silentBody, "hook: " .. tostring(hookReady) .. "  mouse: " .. tostring(mouseHookReady)
-    .. "  (spoofs ScreenPointToRay / ViewportPointToRay / mouse.Hit)")
+    .. "  spoofs Camera ray calls, Workspace.FindPartOnRay* and mouse.Hit/UnitRay. remote aim rewrites every Vector3 arg >= 2 in FireServer while silent is active (experimental, can break other remotes).")
 
 local espBody = section(pvpPage, "esp", function()
     return Config.esp.enabled
@@ -1551,15 +1893,48 @@ end, function(v)
     Config.lag.quality = v
     setQuality(v)
 end)
-toggleRow(gfxBody, "shadows off + fog 400", function()
+toggleRow(gfxBody, "shadows off + fog 400 + env 0", function()
     return Config.lag.shadows
 end, function(v)
     Config.lag.shadows = v
     setShadows(v)
 end)
-noteRow(gfxBody, "client-side only. server lag stays.")
+toggleRow(gfxBody, "flat water (Terrain waves off)", function()
+    return Config.lag.terrain
+end, function(v)
+    Config.lag.terrain = v
+    setTerrain(v)
+end)
 
-local fxBody = section(lagPage, "effects", function()
+local hardBody = section(lagPage, "aggressive", function()
+    return Config.lag.partShadows
+end)
+toggleRow(hardBody, "no part shadows (CastShadow off)", function()
+    return Config.lag.partShadows
+end, function(v)
+    Config.lag.partShadows = v
+    setPartShadows(v)
+end)
+toggleRow(hardBody, "turn off all lights", function()
+    return Config.lag.lights
+end, function(v)
+    Config.lag.lights = v
+    setLights(v)
+end)
+toggleRow(hardBody, "hide decals + textures", function()
+    return Config.lag.decals
+end, function(v)
+    Config.lag.decals = v
+    setDecals(v)
+end)
+toggleRow(hardBody, "keep stripping new objects", function()
+    return Config.lag.keepStrip
+end, function(v)
+    Config.lag.keepStrip = v
+end)
+noteRow(hardBody, "heavy first apply (one workspace sweep). toggle off restores what was stored; objects created while keep-stripping was on are not stored.")
+
+local fxBody = section(lagPage, "effects + post fx", function()
     return Config.lag.effects
 end)
 toggleRow(fxBody, "strip particles / beams / trails", function()
@@ -1568,7 +1943,7 @@ end, function(v)
     Config.lag.effects = v
     setEffects(v)
 end)
-toggleRow(fxBody, "remove post fx (blur / bloom / rays / dof)", function()
+toggleRow(fxBody, "remove post fx (blur / bloom / rays / dof / fog / clouds)", function()
     return Config.lag.postfx
 end, function(v)
     Config.lag.postfx = v
@@ -1598,50 +1973,56 @@ noteRow(fpsBody, "needs executor setfpscap")
 
 local macroPage = addTab("macro", "MACRO")
 
-local recBody = section(macroPage, "record", function()
-    return macro.recording
+local macroBody = section(macroPage, "macro slot + recorder", function()
+    return macro.recording ~= nil
 end)
-buttonRow(recBody, "record / stop", function()
+cycleRow(macroBody, "slot", function()
+    return Config.macro.slot
+end, function(v)
+    Config.macro.slot = v
+    refreshUi()
+end, { 1, 2, 3, 4 })
+buttonRow(macroBody, "record / stop", function()
     if macro.recording then
         recordStop()
     else
         recordStart()
     end
 end)
-buttonRow(recBody, "play", function()
-    playMacro()
+buttonRow(macroBody, "play slot", function()
+    if not playActive() then
+        notify("slot empty or already playing")
+    end
 end)
-buttonRow(recBody, "stop playback", function()
-    stopMacro()
+buttonRow(macroBody, "stop all", stopAllMacros)
+buttonRow(macroBody, "clear slot", function()
+    activeSlot().events = {}
+    notify("slot " .. activeSlotIndex() .. " cleared")
 end)
-noteRow(recBody, "records keyboard + clicks/taps, timestamps relative to start.")
-
-local playBody = section(macroPage, "playback", function()
-    return macro.playing
-end)
-sliderRow(playBody, "speed", function()
-    return Config.macro.speed
+sliderRow(macroBody, "speed", function()
+    return activeSlot().speed
 end, function(v)
-    Config.macro.speed = v
+    activeSlot().speed = v
 end, 0.5, 4, 0.25, "%.2fx")
-toggleRow(playBody, "loop", function()
-    return Config.macro.loop
+toggleRow(macroBody, "loop", function()
+    return activeSlot().loop
 end, function(v)
-    Config.macro.loop = v
+    activeSlot().loop = v
 end)
-sliderRow(playBody, "loop delay", function()
-    return Config.macro.loopDelay
+sliderRow(macroBody, "loop delay", function()
+    return activeSlot().loopDelay
 end, function(v)
-    Config.macro.loopDelay = v
+    activeSlot().loopDelay = v
 end, 0, 2, 0.05, "%.2f s")
+noteRow(macroBody, "speed and loop belong to the selected slot. clicks on this panel, the icon and the triggers are not recorded.")
 
-local trigBody = section(macroPage, "trigger button", function()
-    return Config.macro.triggerVisible
+local trigBody = section(macroPage, "trigger buttons", function()
+    return #Config.macro.triggers > 0
 end)
-toggleRow(trigBody, "visible", function()
-    return Config.macro.triggerVisible
-end, function(v)
-    Config.macro.triggerVisible = v
+buttonRow(trigBody, "add trigger for selected slot", function()
+    if addTrigger then
+        addTrigger()
+    end
 end)
 cycleRow(trigBody, "single tap action", function()
     return Config.macro.tapAction
@@ -1658,17 +2039,79 @@ sliderRow(trigBody, "tap window", function()
 end, function(v)
     Config.macro.tapWindow = v
 end, 0.1, 0.5, 0.02, "%.2f s")
-noteRow(trigBody, "drag to move. tap N times fast to lock / unlock position. single tap runs the action after the window.")
+noteRow(trigBody, "drag a trigger to move it. tap N times fast to lock / unlock it. single tap runs the action after the window. touch recordings replay with SendTouchEvent; keys with keypress/SendKeyEvent; mouse clicks with SendMouseButtonEvent.")
+
+local trigList = inst("Frame", {
+    Size = UDim2.new(1, 0, 0, 0),
+    AutomaticSize = Enum.AutomaticSize.Y,
+    BackgroundTransparency = 1,
+    LayoutOrder = nextOrder(trigBody),
+}, trigBody)
+inst("UIListLayout", {
+    Padding = UDim.new(0, 4),
+    SortOrder = Enum.SortOrder.LayoutOrder,
+}, trigList)
+
+local triggerRows = {}
+
+refreshTriggerRows = function()
+    for _, r in ipairs(triggerRows) do
+        r:Destroy()
+    end
+    table.clear(triggerRows)
+    for i, tc in ipairs(Config.macro.triggers) do
+        local idx = i
+        local entry = tc
+        local r = mkRow(trigList, 24)
+        table.insert(triggerRows, r)
+        label(r, "trigger " .. idx .. "  slot " .. tostring(entry.slot) .. (entry.locked and "  locked" or ""), {
+            Size = UDim2.new(1, -122, 1, 0),
+            TextSize = 11,
+        })
+        local slotBtn = inst("TextButton", {
+            Size = UDim2.fromOffset(56, 22),
+            Position = UDim2.new(1, -118, 0.5, -11),
+            BackgroundColor3 = Theme.panelAlt,
+            Font = Enum.Font.Gotham,
+            TextSize = 11,
+            TextColor3 = Theme.text,
+            Text = "slot " .. tostring(entry.slot),
+            AutoButtonColor = false,
+        }, r)
+        corner(slotBtn, 5)
+        local delBtn = inst("TextButton", {
+            Size = UDim2.fromOffset(56, 22),
+            Position = UDim2.new(1, -58, 0.5, -11),
+            BackgroundColor3 = Theme.panelAlt,
+            Font = Enum.Font.Gotham,
+            TextSize = 11,
+            TextColor3 = Theme.accent,
+            Text = "remove",
+            AutoButtonColor = false,
+        }, r)
+        corner(delBtn, 5)
+        slotBtn.MouseButton1Click:Connect(function()
+            entry.slot = (math.floor(tonumber(entry.slot) or 1) % SLOT_COUNT) + 1
+            if refreshTriggers then
+                refreshTriggers()
+            end
+            refreshTriggerRows()
+        end)
+        delBtn.MouseButton1Click:Connect(function()
+            table.remove(Config.macro.triggers, idx)
+            if rebuildTriggers then
+                rebuildTriggers()
+            end
+            refreshTriggerRows()
+        end)
+    end
+end
 
 local storeBody = section(macroPage, "storage", function()
     return false
 end)
-buttonRow(storeBody, "save macro", saveMacro)
-buttonRow(storeBody, "load macro", loadMacro)
-buttonRow(storeBody, "clear macro", function()
-    macro.events = {}
-    notify("macro cleared")
-end)
+buttonRow(storeBody, "save slots + settings", saveMacro)
+buttonRow(storeBody, "load slots", loadMacro)
 
 -- floating icon + macro trigger ---------------------------------------
 
@@ -1696,116 +2139,172 @@ makeDraggable(icon, icon, function()
 end)
 makeDraggable(header, window, nil)
 
-local trigger = inst("TextButton", {
-    Name = "MacroTrigger",
-    Size = UDim2.fromOffset(52, 52),
-    Position = UDim2.fromOffset(Config.macro.triggerX, Config.macro.triggerY),
-    BackgroundColor3 = Theme.panel,
-    Text = "M",
-    Font = Enum.Font.GothamBold,
-    TextSize = 15,
-    TextColor3 = Theme.dim,
-    AutoButtonColor = false,
-    Visible = Config.macro.triggerVisible,
-    ZIndex = 55,
-}, screen)
-corner(trigger, 26)
-local triggerStroke = stroke(trigger, Theme.stroke, 1.5)
+local triggerButtons = {}
 
-local function refreshTrigger()
-    trigger.Visible = Config.macro.triggerVisible
-    if macro.recording then
-        trigger.Text = "REC"
-        trigger.TextColor3 = Theme.accent
-        triggerStroke.Color = Theme.accent
-    elseif Config.macro.triggerLocked then
-        trigger.Text = "L"
-        trigger.TextColor3 = Theme.text
-        triggerStroke.Color = Theme.dim
-    else
-        trigger.Text = "M"
-        trigger.TextColor3 = Theme.dim
-        triggerStroke.Color = Theme.stroke
-    end
-end
-
-local tapThread = nil
-local tapCount = 0
-
-local function toggleTriggerLock()
-    Config.macro.triggerLocked = not Config.macro.triggerLocked
-    refreshTrigger()
-    notify(Config.macro.triggerLocked and "trigger locked" or "trigger unlocked")
-end
-
-local function onTriggerTap()
-    tapCount = tapCount + 1
-    if tapThread then
-        task.cancel(tapThread)
-        tapThread = nil
-    end
-    if tapCount >= Config.macro.tapCount then
-        tapCount = 0
-        toggleTriggerLock()
-        return
-    end
-    tapThread = task.delay(Config.macro.tapWindow, function()
-        tapThread = nil
-        tapCount = 0
-        if Config.macro.tapAction == "Record" then
-            if macro.recording then
-                recordStop()
-            else
-                recordStart()
-            end
+refreshTriggers = function()
+    for _, tb in ipairs(triggerButtons) do
+        local tc = tb.cfg
+        local btn = tb.btn
+        btn.Visible = tc.visible ~= false
+        if macro.recording == tc.slot then
+            btn.Text = "REC"
+            btn.TextColor3 = Theme.accent
+            tb.stroke.Color = Theme.accent
+        elseif tc.locked then
+            btn.Text = "L" .. tostring(tc.slot)
+            btn.TextColor3 = Theme.text
+            tb.stroke.Color = Theme.dim
         else
-            playMacro()
+            btn.Text = "M" .. tostring(tc.slot)
+            btn.TextColor3 = Theme.dim
+            tb.stroke.Color = Theme.stroke
         end
-        refreshTrigger()
-    end)
+    end
 end
 
-do
-    local dragging, dragStart, startPos, moved = false, nil, nil, 0
-    trigger.InputBegan:Connect(function(input)
-        if input.UserInputType ~= Enum.UserInputType.MouseButton1
-            and input.UserInputType ~= Enum.UserInputType.Touch then
-            return
+rebuildTriggers = function()
+    for _, tb in ipairs(triggerButtons) do
+        if tb.tapThread then
+            pcall(task.cancel, tb.tapThread)
         end
-        dragging = true
-        dragStart = input.Position
-        startPos = trigger.Position
-        moved = 0
-        input.Changed:Connect(function()
-            if input.UserInputState == Enum.UserInputState.End then
+        tb.btn:Destroy()
+    end
+    table.clear(triggerButtons)
+
+    for _, tc in ipairs(Config.macro.triggers) do
+        local x = tonumber(tc.x) or 20
+        local y = tonumber(tc.y) or 300
+        local btn = inst("TextButton", {
+            Name = "MacroTrigger",
+            Size = UDim2.fromOffset(52, 52),
+            Position = UDim2.fromOffset(x, y),
+            BackgroundColor3 = Theme.panel,
+            Text = "M1",
+            Font = Enum.Font.GothamBold,
+            TextSize = 14,
+            TextColor3 = Theme.dim,
+            AutoButtonColor = false,
+            ZIndex = 55,
+        }, screen)
+        corner(btn, 26)
+        local btnStroke = stroke(btn, Theme.stroke, 1.5)
+        local tb = { cfg = tc, btn = btn, stroke = btnStroke, taps = 0, tapThread = nil }
+        table.insert(triggerButtons, tb)
+
+        local dragging, dragStart, startPos, moved = false, nil, nil, 0
+        btn.InputBegan:Connect(function(input)
+            if dragging then
+                return
+            end
+            if input.UserInputType ~= Enum.UserInputType.MouseButton1
+                and input.UserInputType ~= Enum.UserInputType.Touch then
+                return
+            end
+            dragging = true
+            dragStart = input.Position
+            startPos = btn.Position
+            moved = 0
+            input.Changed:Connect(function()
+                if not dragging or input.UserInputState ~= Enum.UserInputState.End then
+                    return
+                end
                 dragging = false
                 if moved > 6 then
-                    Config.macro.triggerX = trigger.Position.X.Offset
-                    Config.macro.triggerY = trigger.Position.Y.Offset
-                else
-                    onTriggerTap()
+                    tc.x = btn.Position.X.Offset
+                    tc.y = btn.Position.Y.Offset
+                    return
                 end
-            end
+                tb.taps = tb.taps + 1
+                if tb.tapThread then
+                    pcall(task.cancel, tb.tapThread)
+                    tb.tapThread = nil
+                end
+                if tb.taps >= (tonumber(Config.macro.tapCount) or 2) then
+                    tb.taps = 0
+                    tc.locked = not tc.locked
+                    refreshTriggers()
+                    if refreshTriggerRows then
+                        refreshTriggerRows()
+                    end
+                    notify(tc.locked and ("trigger locked (slot " .. tostring(tc.slot) .. ")") or "trigger unlocked")
+                    return
+                end
+                tb.tapThread = task.delay(tonumber(Config.macro.tapWindow) or 0.25, function()
+                    tb.tapThread = nil
+                    tb.taps = 0
+                    if Config.macro.tapAction == "Record" then
+                        if macro.recording then
+                            recordStop()
+                        else
+                            recordStart(tc.slot)
+                        end
+                    elseif not playSlot(tc.slot) then
+                        notify("slot " .. tostring(tc.slot) .. " empty or busy")
+                    end
+                    refreshTriggers()
+                end)
+            end)
         end)
-    end)
-    trigger.InputChanged:Connect(function(input)
-        if not dragging or Config.macro.triggerLocked then
-            return
+        btn.InputChanged:Connect(function(input)
+            if not dragging or tc.locked then
+                return
+            end
+            if input.UserInputType ~= Enum.UserInputType.MouseMovement
+                and input.UserInputType ~= Enum.UserInputType.Touch then
+                return
+            end
+            local delta = input.Position - dragStart
+            moved = math.max(moved, math.abs(delta.X) + math.abs(delta.Y))
+            btn.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y
+            )
+        end)
+    end
+    refreshTriggers()
+    isOverOwnGui = function(pos)
+        local px, py = pos.X, pos.Y
+        local function inside(obj)
+            if not obj or not obj.Visible then
+                return false
+            end
+            local ap = obj.AbsolutePosition
+            local as = obj.AbsoluteSize
+            return px >= ap.X and px <= ap.X + as.X and py >= ap.Y and py <= ap.Y + as.Y
         end
-        if input.UserInputType ~= Enum.UserInputType.MouseMovement
-            and input.UserInputType ~= Enum.UserInputType.Touch then
-            return
+        if inside(window) or inside(icon) then
+            return true
         end
-        local delta = input.Position - dragStart
-        moved = math.max(moved, math.abs(delta.X) + math.abs(delta.Y))
-        trigger.Position = UDim2.new(
-            startPos.X.Scale, startPos.X.Offset + delta.X,
-            startPos.Y.Scale, startPos.Y.Offset + delta.Y
-        )
-    end)
+        for _, tb in ipairs(triggerButtons) do
+            if inside(tb.btn) then
+                return true
+            end
+        end
+        return false
+    end
 end
 
-refreshTrigger()
+addTrigger = function()
+    if #Config.macro.triggers >= 8 then
+        notify("max 8 triggers")
+        return
+    end
+    local n = #Config.macro.triggers + 1
+    table.insert(Config.macro.triggers, {
+        x = 70 + (n - 1) * 6,
+        y = 220 + (n - 1) * 58,
+        slot = activeSlotIndex(),
+        visible = true,
+        locked = false,
+    })
+    rebuildTriggers()
+    if refreshTriggerRows then
+        refreshTriggerRows()
+    end
+    notify("trigger added -> slot " .. activeSlotIndex())
+end
+
+rebuildTriggers()
 
 -- zone overlay ---------------------------------------------------------
 
@@ -1961,8 +2460,18 @@ local function loadConfig()
     end
     mergeDefaults(decoded, DEFAULTS)
     Config = decoded
-    refreshTrigger()
-    notify("config loaded (reopen menu)")
+    if Config.silent.enabled then
+        installSilentHook()
+        installMouseHook()
+    end
+    refreshUi()
+    if rebuildTriggers then
+        rebuildTriggers()
+    end
+    if refreshTriggerRows then
+        refreshTriggerRows()
+    end
+    notify("config loaded")
 end
 
 headerButton("save", -142, saveConfig)
@@ -1989,14 +2498,14 @@ Players.PlayerRemoving:Connect(function(plr)
     friendCache[plr.UserId] = nil
 end)
 
-RunService.RenderStepped:Connect(function(dt)
+RunService:BindToRenderStep("BloxFruitsPvP_Aim", Enum.RenderPriority.Last.Value, function(dt)
     if not Camera or Camera ~= Workspace.CurrentCamera then
         Camera = Workspace.CurrentCamera
     end
     if not Camera then
         return
     end
-    stepAim(dt)
+    pcall(stepAim, dt)
     updateZone()
 end)
 
@@ -2013,7 +2522,9 @@ task.spawn(function()
         last = last + 1 / 30
         if last >= 0.5 then
             last = 0
-            refreshTrigger()
+            if refreshTriggers then
+                refreshTriggers()
+            end
             for _, entry in ipairs(statusDots) do
                 local on = entry.get and entry.get()
                 entry.dot.BackgroundColor3 = on and Theme.accent or Theme.dim
@@ -2023,9 +2534,32 @@ task.spawn(function()
                 Config.aim.enabled and "on" or "off",
                 Config.silent.enabled and "on" or "off",
                 Config.esp.enabled and "on" or "off",
-                #macro.events
+                slotEventCount()
             )
         end
+    end
+end)
+
+Workspace.DescendantAdded:Connect(function(d)
+    if not Config.lag.keepStrip then
+        return
+    end
+    if Config.lag.effects and EFFECT_CLASSES[d.ClassName] then
+        pcall(function()
+            d.Enabled = false
+        end)
+    elseif Config.lag.lights and d:IsA("Light") then
+        pcall(function()
+            d.Enabled = false
+        end)
+    elseif Config.lag.decals and (d:IsA("Decal") or d:IsA("Texture")) then
+        pcall(function()
+            d.Transparency = 1
+        end)
+    elseif Config.lag.partShadows and d:IsA("BasePart") then
+        pcall(function()
+            d.CastShadow = false
+        end)
     end
 end)
 
@@ -2044,12 +2578,28 @@ end
 if Config.lag.postfx then
     setPostFX(true)
 end
+if Config.lag.terrain then
+    setTerrain(true)
+end
 if Config.lag.effects then
     setEffects(true)
+end
+if Config.lag.lights then
+    setLights(true)
+end
+if Config.lag.decals then
+    setDecals(true)
+end
+if Config.lag.partShadows then
+    setPartShadows(true)
 end
 if Config.lag.fpsCap > 0 then
     applyFpsCap()
 end
+if refreshTriggerRows then
+    refreshTriggerRows()
+end
+refreshUi()
 
 selectTab("pvp")
 notify("panel loaded  (" .. Config.ui.key .. " toggles menu)")
